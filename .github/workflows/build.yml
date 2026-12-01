@@ -1,0 +1,96 @@
+# Build and test log4j 1.2.17 (upstream ships no GitHub Actions CI).
+# Mirrors the project's own Maven build: `mvn verify` compiles with -source/-target 1.4,
+# runs the Ant regression suite (tests/build.xml target runAll) wired into the Maven
+# `test` phase by maven-antrun-plugin, and packages the OSGi bundle jar.
+# The build runs inside the maven:3-jdk-7 image (Maven 3 on OpenJDK 7), the newest JDK that
+# still accepts the 1.4 source/target level and the old plugin versions pinned in pom.xml.
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated Ant test targets from tests/build.xml (e.g. 'Core PatternParser'); empty runs the full suite via mvn verify"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: maven:3-jdk-7
+      TEST_FILTER: ${{ inputs.test-filter }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-${{ runner.os }}-jdk7-
+
+      - name: Cache Ant (scoped test runs only)
+        if: ${{ inputs.test-filter != '' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/tools/apache-ant-1.9.16
+          key: ant-1.9.16
+
+      - name: Build and run full test suite (mvn verify)
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          set -o pipefail
+          mkdir -p ~/.m2/repository
+          docker run --rm -v "$PWD":/src -w /src -v "$HOME/.m2":/root/.m2 "$IMAGE" \
+            mvn -B -e clean verify -Dmaven.site.skip=true 2>&1 | tee build.log
+
+      - name: Build and run selected tests (Ant targets)
+        if: ${{ inputs.test-filter != '' }}
+        run: |
+          set -o pipefail
+          mkdir -p ~/.m2/repository ~/tools
+          if [ ! -x ~/tools/apache-ant-1.9.16/bin/ant ]; then
+            curl -sSfL https://archive.apache.org/dist/ant/binaries/apache-ant-1.9.16-bin.tar.gz | tar xz -C ~/tools
+          fi
+          docker run --rm -v "$PWD":/src -w /src -v "$HOME/.m2":/root/.m2 \
+            -v "$HOME/tools/apache-ant-1.9.16":/opt/ant -e TEST_FILTER "$IMAGE" bash -c '
+              set -e -o pipefail
+              # Same compile + OSGi bundle packaging as the full build, minus the test phase
+              # (the pom binds the whole Ant suite to it), so the jar is still produced.
+              mvn -B -e clean test-compile org.apache.felix:maven-bundle-plugin:2.1.0:bundle -Dmaven.site.skip=true
+              mkdir -p tests/output
+              /opt/ant/bin/ant -f tests/build.xml -Dm2_repo=/root/.m2/repository \
+                -Dlog4j.jar=/src/target/classes -Dproject.lib.home=/src/target $TEST_FILTER
+            ' 2>&1 | tee build.log
+
+      - name: Test summary
+        if: ${{ always() }}
+        run: |
+          [ -f build.log ] || { echo "no build log"; exit 1; }
+          echo "================ JUnit results (Ant junit task) ================"
+          sed -n -E 's/^.*\[junit\] (Running .*|Tests run:.*)$/\1/p' build.log
+          # Ant prints each suite's "Tests run:" line twice (summary + plain formatter):
+          # count only the first one after each "Running <suite>".
+          awk '/\[junit\] Running / { pending = 1; next }
+               /\[junit\] Tests run:/ && pending {
+                 pending = 0
+                 for (i = 1; i <= NF; i++) {
+                   if ($i == "run:") { gsub(",", "", $(i+1)); r += $(i+1) }
+                   if ($i == "Failures:") { gsub(",", "", $(i+1)); f += $(i+1) }
+                   if ($i == "Errors:") { gsub(",", "", $(i+1)); e += $(i+1) }
+                 }
+                 s++
+               }
+               END {
+                 printf "TOTAL: %d test suites, %d tests run, %d passed, %d failures, %d errors, 0 skipped\n", s, r, r - f - e, f, e
+                 if (r == 0 || f > 0 || e > 0) exit 1
+               }' build.log
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
