@@ -53,7 +53,9 @@ public class SocketNode implements Runnable {
     this.socket = socket;
     this.hierarchy = hierarchy;
     try {
-      ois = new ObjectInputStream(
+      // Only LoggingEvent and the classes it is made of may be
+      // deserialized from the wire, see CVE-2019-17571.
+      ois = new HardenedLoggingEventInputStream(
                          new BufferedInputStream(socket.getInputStream()));
     } catch(InterruptedIOException e) {
       Thread.currentThread().interrupt();
